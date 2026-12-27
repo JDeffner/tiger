@@ -1,0 +1,165 @@
+name: Build CK3 Tiger preview
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: ck3-preview
+
+jobs:
+  source:
+    if: github.repository == 'JDeffner/tiger' && github.ref == 'refs/heads/ck3-preview'
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.prepare.outputs.revision }}
+      game: ${{ steps.prepare.outputs.game }}
+      version: ${{ steps.prepare.outputs.version }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: amtep/tiger
+          ref: main
+          persist-credentials: false
+
+      - name: Pin upstream and identify the preview in --version
+        id: prepare
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          constants = Path("ck3-tiger/src/lib.rs").read_text()
+          game = re.search(r'^\s*version: "(\d+\.\d+\.\d+)(?: |")', constants, re.M)[1]
+          tag = f"ck3-{game}-{revision[:12]}"
+          # Cargo still reports the last stable package version between releases.
+          package = re.compile(r'(\bname = "ck3-tiger"\nversion = ")(\d+\.\d+\.\d+)"')
+          manifest = Path("ck3-tiger/Cargo.toml")
+          base = package.search(manifest.read_text())[2]
+          version = f"{base}+preview.ck3.{game}.g{revision[:12]}"
+          for path in (manifest, Path("Cargo.lock")):
+              text = path.read_text()
+              if package.findall(text) != [('name = "ck3-tiger"\nversion = "', base)]:
+                  raise ValueError(f"Unexpected CK3 package in {path}")
+              path.write_text(package.sub(rf'\g<1>{version}"', text))
+
+          print(f"Building {version} from amtep/tiger@{revision}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"revision={revision}\ngame={game}\nversion={version}\ntag={tag}", file=out)
+
+      - name: Skip an existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "Already published $TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Archive the exact sources for both builds
+        if: steps.check.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          git add ck3-tiger/Cargo.toml Cargo.lock
+          git archive --prefix=tiger/ -o "tiger-source-$TAG.tar.gz" "$(git write-tree)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.check.outputs.publish == 'true'
+        with:
+          name: source
+          path: tiger-source-*.tar.gz
+          if-no-files-found: error
+
+  build:
+    needs: source
+    if: needs.source.outputs.publish == 'true'
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            binary: ck3-tiger
+          - os: windows-latest
+            platform: windows
+            binary: ck3-tiger.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.source.outputs.tag }}
+      VERSION: ${{ needs.source.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      BINARY: ${{ matrix.binary }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+      - name: Build the CK3 validator with upstream's minimum Rust version
+        run: |
+          tar -xzf "tiger-source-$TAG.tar.gz"
+          cd tiger
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          cargo +1.88.0 build --release --locked -p ck3-tiger --bin ck3-tiger
+          actual=$("target/release/$BINARY" --version | tr -d '\r')
+          echo "$actual"
+          test "$actual" = "ck3-tiger $VERSION"
+
+      - name: Run CK3 library tests
+        if: runner.os == 'Linux'
+        working-directory: tiger
+        run: cargo +1.88.0 test --locked --release -p tiger-lib --no-default-features --features ck3 --lib
+
+      - name: Package the CLI, license and upstream documentation
+        run: |
+          mkdir package
+          cp -p tiger/{README.md,filter.md,annotations.md,CONTRIBUTORS.md,LICENSE,ck3-tiger.conf} package/
+          cp -p "tiger/target/release/$BINARY" package/
+          archive="ck3-tiger-$PLATFORM-x64-$TAG"
+          if [[ $PLATFORM == windows ]]; then
+            python -m zipfile -c "$archive.zip" package/*
+          else
+            tar -czf "$archive.tar.gz" -C package .
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: ck3-tiger-${{ matrix.platform }}-x64-*
+          if-no-files-found: error
+
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - name: Publish both platforms together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.source.outputs.tag }}
+          REVISION: ${{ needs.source.outputs.revision }}
+          GAME: ${{ needs.source.outputs.game }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          files=("ck3-tiger-windows-x64-$TAG.zip" "ck3-tiger-linux-x64-$TAG.tar.gz" "tiger-source-$TAG.tar.gz")
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat > notes.md <<EOF
+          Unofficial CK3 Tiger preview for CK3 $GAME, built from [amtep/tiger@$REVISION](https://github.com/amtep/tiger/commit/$REVISION). For official releases, see [amtep/tiger](https://github.com/amtep/tiger/releases).
+
+          Run \`ck3-tiger --version\` to check for \`$VERSION\`. To update, download a newer preview from this fork. The built-in updater uses the official release channel.
+
+          Both x64 builds use Rust 1.88.0 and the same locked source. Only the CK3 package version in Cargo.toml and Cargo.lock differs from upstream. Use **tiger-source-$TAG.tar.gz** for the exact build source. GitHub's automatic source archives refer to the [build workflow](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/ck3-preview.yml).
+          EOF
+          gh release create "$TAG" "${files[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest --title "CK3 Tiger preview for $GAME (${REVISION:0:12})" --notes-file notes.md
