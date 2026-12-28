@@ -7,12 +7,18 @@ permissions:
 
 concurrency: ck3-preview
 
+env:
+  # Full SHA of the fork changes proposed in amtep/tiger#410, based on upstream main.
+  # Everything it adds to upstream is merged into the build. Empty builds plain upstream.
+  CHANGE: d8071ad425a5a76002e20e01c11cd84c4f3e70e4
+
 jobs:
   source:
     if: github.repository == 'JDeffner/tiger' && github.ref == 'refs/heads/ck3-preview'
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.prepare.outputs.revision }}
+      base: ${{ steps.prepare.outputs.base }}
       game: ${{ steps.prepare.outputs.game }}
       version: ${{ steps.prepare.outputs.version }}
       tag: ${{ steps.prepare.outputs.tag }}
@@ -22,9 +28,10 @@ jobs:
         with:
           repository: amtep/tiger
           ref: main
+          fetch-depth: 0 # The merge needs the common ancestor.
           persist-credentials: false
 
-      - name: Pin upstream and identify the preview in --version
+      - name: Pin upstream, merge the pinned changes and identify the preview in --version
         id: prepare
         shell: python
         run: |
@@ -33,24 +40,46 @@ jobs:
           import subprocess
           from pathlib import Path
 
-          revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          revision = build = git("rev-parse", "HEAD")
+          base = ""
+          change = os.environ["CHANGE"]
+          if change:
+              if not re.fullmatch(r"[0-9a-f]{40}", change):
+                  raise SystemExit(f"CHANGE must be a full commit SHA or empty, got {change!r}")
+              git("fetch", "--no-tags", f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}", change)
+              fork_point = git("merge-base", revision, change)
+              if git("diff", "--name-only", fork_point, change, "--", ".github"):
+                  raise SystemExit("CHANGE must not touch .github. Pin a branch made from upstream main.")
+              merge = subprocess.run(["git", "merge-tree", "--write-tree", revision, change], stdout=subprocess.PIPE, text=True)
+              if merge.returncode:
+                  raise SystemExit(f"{change} does not merge into amtep/tiger@{revision}:\n{merge.stdout}")
+              tree = merge.stdout.strip()
+              # Once upstream contains the change, this is a plain upstream build again.
+              if tree != git("rev-parse", "HEAD^{tree}"):
+                  git("read-tree", "--reset", "-u", tree)
+                  # The tree ID names the merged sources, so a new upstream or a new pin gets a new tag.
+                  base, build = fork_point, tree
+
           constants = Path("ck3-tiger/src/lib.rs").read_text()
           game = re.search(r'^\s*version: "(\d+\.\d+\.\d+)(?: |")', constants, re.M)[1]
-          tag = f"ck3-{game}-{revision[:12]}"
+          tag = f"ck3-{game}-{build[:12]}"
           # Cargo still reports the last stable package version between releases.
           package = re.compile(r'(\bname = "ck3-tiger"\nversion = ")(\d+\.\d+\.\d+)"')
           manifest = Path("ck3-tiger/Cargo.toml")
-          base = package.search(manifest.read_text())[2]
-          version = f"{base}+preview.ck3.{game}.g{revision[:12]}"
+          package_version = package.search(manifest.read_text())[2]
+          version = f"{package_version}+preview.ck3.{game}.g{build[:12]}"
           for path in (manifest, Path("Cargo.lock")):
               text = path.read_text()
-              if package.findall(text) != [('name = "ck3-tiger"\nversion = "', base)]:
+              if package.findall(text) != [('name = "ck3-tiger"\nversion = "', package_version)]:
                   raise ValueError(f"Unexpected CK3 package in {path}")
               path.write_text(package.sub(rf'\g<1>{version}"', text))
 
-          print(f"Building {version} from amtep/tiger@{revision}")
+          print(f"Building {version} from amtep/tiger@{revision}" + (f" with {base}...{change}" if base else ""))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"revision={revision}\ngame={game}\nversion={version}\ntag={tag}", file=out)
+              print(f"revision={revision}\nbase={base}\ngame={game}\nversion={version}\ntag={tag}", file=out)
 
       - name: Skip an existing release
         id: check
@@ -118,6 +147,14 @@ jobs:
         working-directory: tiger
         run: cargo +1.88.0 test --locked --release -p tiger-lib --no-default-features --features ck3 --lib
 
+      # Upstream's integration tests do not compile on its minimum Rust version.
+      - name: Run CK3 integration tests
+        if: runner.os == 'Linux'
+        working-directory: tiger
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          cargo +1.101.0 test --locked -p tiger-lib --no-default-features --features ck3 --test '*'
+
       - name: Package the CLI, license and upstream documentation
         run: |
           mkdir package
@@ -149,17 +186,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.source.outputs.tag }}
           REVISION: ${{ needs.source.outputs.revision }}
+          BASE: ${{ needs.source.outputs.base }}
           GAME: ${{ needs.source.outputs.game }}
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           files=("ck3-tiger-windows-x64-$TAG.zip" "ck3-tiger-linux-x64-$TAG.tar.gz" "tiger-source-$TAG.tar.gz")
           sha256sum "${files[@]}" > SHA256SUMS
+          difference="Only the CK3 package version in Cargo.toml and Cargo.lock differs from upstream."
+          if [[ -n $BASE ]]; then
+            difference="This build adds [the fork changes through ${CHANGE:0:12}](https://github.com/$GITHUB_REPOSITORY/compare/$BASE...$CHANGE) to upstream and updates the CK3 package version. The 12 characters ${TAG##*-} identify the merged source tree before version stamping."
+          fi
           cat > notes.md <<EOF
           Unofficial CK3 Tiger preview for CK3 $GAME, built from [amtep/tiger@$REVISION](https://github.com/amtep/tiger/commit/$REVISION). For official releases, see [amtep/tiger](https://github.com/amtep/tiger/releases).
 
+          AI wrote this build workflow and the fixes proposed in [amtep/tiger#410](https://github.com/amtep/tiger/pull/410). The fork maintainer has not reviewed every change in detail.
+
           Run \`ck3-tiger --version\` to check for \`$VERSION\`. To update, download a newer preview from this fork. The built-in updater uses the official release channel.
 
-          Both x64 builds use Rust 1.88.0 and the same locked source. Only the CK3 package version in Cargo.toml and Cargo.lock differs from upstream. Use **tiger-source-$TAG.tar.gz** for the exact build source. GitHub's automatic source archives refer to the [build workflow](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/ck3-preview.yml).
+          Both x64 builds use Rust 1.88.0 and the same locked source. $difference Use **tiger-source-$TAG.tar.gz** for the exact build source. GitHub's automatic source archives refer to the [build workflow](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/ck3-preview.yml).
           EOF
           gh release create "$TAG" "${files[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --latest --title "CK3 Tiger preview for $GAME (${REVISION:0:12})" --notes-file notes.md
+            --target "$GITHUB_SHA" --latest --title "CK3 Tiger preview for $GAME (${TAG##*-})" --notes-file notes.md
